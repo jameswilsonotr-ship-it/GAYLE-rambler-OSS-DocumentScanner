@@ -5,7 +5,7 @@ permissions:
   contents: write
 jobs:
   build-and-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,25 +17,55 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
-      - name: Accept Android SDK Licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-      - name: Install Dependencies (Yarn + NativeScript)
+      - name: Setup Android SDK (platform-tools, emulator, NDK)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "emulator" "ndk;27.3.13750724" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+      - name: Install NativeScript CLI and JS Dependencies
+        env:
+          YARN_ENABLE_IMMUTABLE_INSTALLS: false
         run: |
           corepack enable || true
-          yarn install --no-immutable || npm install --legacy-peer-deps
-          npm install -g nativescript
-      - name: Build DocumentScanner Android APK
+          npm i -g @akylas/nativescript-cli --ignore-scripts --legacy-peer-deps
+          ns package-manager set yarn2
+          ns usage-reporting disable
+          ns error-reporting disable
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (pkg.resolutions) {
+              pkg.resolutions = Object.fromEntries(
+                Object.entries(pkg.resolutions).filter(([_, v]) => typeof v === "string" && v.startsWith("patch:"))
+              );
+            }
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2));
+          '
+          yarn install --silent || yarn install --no-immutable || npm install --legacy-peer-deps
+      - name: Fetch Prebuilt Dev Resources
         run: |
-          ns build android --env.app=documentscanner --env.adhoc || npx ns build android --env.app=documentscanner
+          if [ -f scripts/ci.prepare.sh ]; then
+            sh scripts/ci.prepare.sh --platform android --flavor documentscanner --version "2.00.3"
+          fi
+      - name: Build DocumentScanner Android APK
+        env:
+          APP_ID: com.akylas.documentscanner
+          APP_BUILD_PATH: build/documentscanner
+          APP_RESOURCES: App_Resources/documentscanner
+          IGNORE_APP_SCOPE: cardwallet
+        run: |
+          ns build android --env.adhoc --env.playStoreBuild=0 --gradleArgs=-PabiFilters=arm64-v8a
       - name: Publish Raw APK Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          APK=$(find platforms/android -name "*.apk" | head -n 1)
+          APK=$(find . -path "*/outputs/apk/*" -name "*.apk" ! -name "*-androidTest.apk" | head -n 1)
           echo "Found APK: $APK"
           test -n "$APK"
           cp "$APK" GAYLE-rambler-OSS-DocumentScanner-latest.apk
-          gh release delete v1.0.0-gayle-baseline -y || true
-          gh release create v1.0.0-gayle-baseline GAYLE-rambler-OSS-DocumentScanner-latest.apk \
-            --title "GAYLE OSS DocumentScanner Baseline APK" \
-            --notes "Direct raw NativeScript DocumentScanner APK auto-built by GAYLE Fleet CI."
+          TAG="v1.0.0-gayle-baseline"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" GAYLE-rambler-OSS-DocumentScanner-latest.apk --clobber
+          else
+            gh release create "$TAG" GAYLE-rambler-OSS-DocumentScanner-latest.apk               --title "GAYLE OSS DocumentScanner Baseline APK"               --notes "Direct raw NativeScript DocumentScanner APK auto-built by GAYLE Fleet CI."
+          fi
